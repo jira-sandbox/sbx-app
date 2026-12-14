@@ -1,0 +1,15 @@
+{
+  "name": "sbx-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tiny sample app for testing the Jira, Slack and GitHub review flow. No dependencies.",
+  "type": "module",
+  "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "test": "node --test",
+    "build": "node scripts/build.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

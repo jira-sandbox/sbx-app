@@ -1,0 +1,256 @@
+# Jira review check
+#
+# Runs when Jira automation asks for it (a work item moved to "Review Requested")
+# and on every pull request update. It checks out the PR's code, runs your
+# lint / type check / tests / build commands, looks at the PR itself
+# (conflicts, size, tests touched, risky files), then:
+#   1. posts or updates one summary comment on the PR,
+#   2. writes the same summary to the run's job summary,
+#   3. sends the results to a Jira automation incoming webhook.
+#
+# Setup (Settings -> Secrets and variables -> Actions):
+#   Secrets:   JIRA_WEBHOOK_URL, JIRA_WEBHOOK_TOKEN
+#   Variables: JIRA_PROJECT_KEY (e.g. APP)
+#              NODE_VERSION and/or PYTHON_VERSION (optional toolchains)
+#              INSTALL_CMD, LINT_CMD, TYPECHECK_CMD, TEST_CMD, BUILD_CMD, SECURITY_CMD
+#              SIZE_WARN (default 400), BASE_BRANCHES (default main,master,develop)
+# Any command variable left empty is skipped.
+
+name: Jira review check
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_key:
+        description: "Jira work item key, e.g. APP-123"
+        required: true
+        type: string
+      requested_by:
+        description: "Who requested the review"
+        required: false
+        type: string
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: jira-review-${{ inputs.issue_key || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Find the pull request
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      issue_key: ${{ steps.find.outputs.issue_key }}
+      pr_number: ${{ steps.find.outputs.pr_number }}
+      head_sha: ${{ steps.find.outputs.head_sha }}
+      found: ${{ steps.find.outputs.found }}
+      code_changed: ${{ steps.find.outputs.code_changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Match the Jira key to an open PR
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PROJECT_KEY: ${{ vars.JIRA_PROJECT_KEY || 'APP' }}
+          INPUT_KEY: ${{ inputs.issue_key }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            key=$(printf '%s %s' "$PR_TITLE" "$PR_BRANCH" | tr '[:lower:]' '[:upper:]' \
+                  | grep -oE "(^|[^A-Z0-9])${PROJECT_KEY}-[0-9]+" | head -n1 | grep -oE "${PROJECT_KEY}-[0-9]+" || true)
+            if [ -z "$key" ]; then
+              echo "No ${PROJECT_KEY}-123 style key in the PR title or branch; nothing to report."
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            {
+              echo "issue_key=$key"
+              echo "pr_number=$PR_NUMBER"
+              echo "head_sha=$PR_SHA"
+              echo "found=true"
+            } >> "$GITHUB_OUTPUT"
+            pr="$PR_NUMBER"
+          else
+            key=$(printf '%s' "$INPUT_KEY" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')
+            echo "issue_key=$key" >> "$GITHUB_OUTPUT"
+            gh pr list --repo "$REPO" --state open --limit 100 \
+              --json number,title,headRefName,headRefOid,updatedAt,isDraft > prs.json
+            python3 .github/scripts/jira_review.py find-pr --key "$key" --prs prs.json > found.txt
+            cat found.txt | tee -a "$GITHUB_OUTPUT"
+            pr=$(sed -n 's/^pr_number=//p' found.txt)
+            if [ -z "$pr" ]; then exit 0; fi
+          fi
+          # Documentation-only PRs skip install, tests and build.
+          gh pr view "$pr" --repo "$REPO" --json files > files.json
+          python3 .github/scripts/jira_review.py code-changed --files files.json | tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    name: Run checks on the PR code
+    needs: resolve
+    if: needs.resolve.outputs.found == 'true' && needs.resolve.outputs.code_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # No secrets here: this job runs code from the pull request.
+    permissions:
+      contents: read
+    outputs:
+      install: ${{ steps.install.outcome }}
+      lint: ${{ steps.lint.outcome }}
+      typecheck: ${{ steps.typecheck.outcome }}
+      test: ${{ steps.test.outcome }}
+      build: ${{ steps.build.outcome }}
+      security: ${{ steps.security.outcome }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        if: vars.NODE_VERSION != ''
+        with:
+          node-version: ${{ vars.NODE_VERSION }}
+
+      - uses: actions/setup-python@v6
+        if: vars.PYTHON_VERSION != ''
+        with:
+          python-version: ${{ vars.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        id: install
+        if: vars.INSTALL_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.INSTALL_CMD }}
+
+      - name: Lint
+        id: lint
+        if: vars.LINT_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.LINT_CMD }}
+
+      - name: Type check
+        id: typecheck
+        if: vars.TYPECHECK_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.TYPECHECK_CMD }}
+
+      - name: Tests
+        id: test
+        if: vars.TEST_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.TEST_CMD }}
+
+      - name: Build
+        id: build
+        if: vars.BUILD_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.BUILD_CMD }}
+
+      - name: Security scan
+        id: security
+        if: vars.SECURITY_CMD != ''
+        continue-on-error: true
+        run: ${{ vars.SECURITY_CMD }}
+
+  report:
+    name: Report to the PR, Jira and Slack
+    needs: [resolve, checks]
+    if: always() && needs.resolve.outputs.issue_key != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Collect pull request facts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.resolve.outputs.pr_number }}
+          FOUND: ${{ needs.resolve.outputs.found }}
+        run: |
+          set -euo pipefail
+          if [ "$FOUND" = "true" ]; then
+            gh pr view "$PR" --repo "$REPO" \
+              --json number,title,body,url,isDraft,mergeable,baseRefName,headRefName,additions,deletions,changedFiles,files > pr.json
+          else
+            : > pr.json
+          fi
+
+      - name: Build the report
+        id: report
+        env:
+          ISSUE_KEY: ${{ needs.resolve.outputs.issue_key }}
+          FOUND: ${{ needs.resolve.outputs.found }}
+          DOCS_ONLY: ${{ needs.resolve.outputs.code_changed == 'false' }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          OUT_INSTALL: ${{ needs.checks.outputs.install }}
+          OUT_LINT: ${{ needs.checks.outputs.lint }}
+          OUT_TYPECHECK: ${{ needs.checks.outputs.typecheck }}
+          OUT_TEST: ${{ needs.checks.outputs.test }}
+          OUT_BUILD: ${{ needs.checks.outputs.build }}
+          OUT_SECURITY: ${{ needs.checks.outputs.security }}
+          SIZE_WARN: ${{ vars.SIZE_WARN }}
+          BASE_BRANCHES: ${{ vars.BASE_BRANCHES }}
+        run: |
+          python3 .github/scripts/jira_review.py report --pr pr.json \
+            --out-md report.md --out-json jira_payload.json | tee -a "$GITHUB_OUTPUT"
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update the PR comment
+        if: needs.resolve.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.resolve.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          cid=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                --jq '.[] | select(.body | contains("<!-- jira-review-check -->")) | .id' | tail -n1)
+          if [ -n "$cid" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$cid" -F body=@report.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file report.md
+          fi
+
+      - name: Send results to Jira
+        env:
+          JIRA_WEBHOOK_URL: ${{ secrets.JIRA_WEBHOOK_URL }}
+          JIRA_WEBHOOK_TOKEN: ${{ secrets.JIRA_WEBHOOK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${JIRA_WEBHOOK_URL:-}" ]; then
+            echo "::warning::JIRA_WEBHOOK_URL is not set, so Jira was not updated."
+            exit 0
+          fi
+          curl --fail-with-body -sS -X POST "$JIRA_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Automation-Webhook-Token: $JIRA_WEBHOOK_TOKEN" \
+            --data @jira_payload.json
+
+      - name: Mark the check red when verification failed
+        if: steps.report.outputs.overall == 'Failed' || steps.report.outputs.overall == 'No PR found'
+        run: |
+          echo "::error::Verification result: ${{ steps.report.outputs.overall }}. See the summary above."
+          exit 1
