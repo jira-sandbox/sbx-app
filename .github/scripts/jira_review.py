@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Helper for the "Jira review check" GitHub Actions workflow.
 
-Two subcommands:
+Three subcommands:
 
-  find-pr  Pick the open pull request that belongs to a Jira work item key.
-           Prints GitHub Actions outputs (pr_number=..., head_sha=..., found=...).
+  find-pr       Pick the open pull request that belongs to a Jira work item key.
+                Prints GitHub Actions outputs (pr_number=..., head_sha=..., found=...).
 
   code-changed  Print code_changed=false when a PR only touches documentation
-           or assets, so the workflow can skip install, tests and build.
+                or assets, so the workflow can skip Level 2 (build and test).
 
-  report   Combine the check outcomes and the pull request facts into
-           report.md (for the PR comment and job summary) and
-           jira_payload.json (for the Jira automation incoming webhook).
+  report        Combine the Level 1 PR basics and the Level 2 build-and-test
+                outcomes into report.md (for the PR comment and job summary)
+                and jira_payload.json (for the Jira automation incoming webhook).
 
 Standard library only, so it runs on any GitHub-hosted runner.
 """
@@ -21,45 +21,33 @@ import json
 import os
 import re
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 KEY_FORMAT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 MARKER = "<!-- jira-review-check -->"
 
-# Check outcome from GitHub ("success", "failure", "skipped", "cancelled", "")
-# mapped to our result levels.
-PASS, WARN, FAIL, SKIP, INFO = "pass", "warn", "fail", "skip", "info"
-ICON = {PASS: "✅", WARN: "⚠️", FAIL: "❌", SKIP: "➖", INFO: "ℹ️"}
+PASS, WARN, FAIL, INFO = "pass", "warn", "fail", "info"
+ICON = {PASS: "✅", WARN: "⚠️", FAIL: "❌", INFO: "ℹ️"}
 
-TEST_FILE = re.compile(
-    r"(^|/)(tests?|__tests__|specs?|androidTest|testing)/"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$"
-    r"|_test\.(go|py|rb|dart)$"
-    r"|(^|/)test_[^/]+\.py$"
-    r"|Tests?\.(java|kt|swift|cs)$",
-    re.IGNORECASE,
-)
+L1 = "Level 1 · PR basics"
+L2 = "Level 2 · Build and test"
+
 DOC_FILE = re.compile(r"\.(md|mdx|txt|rst|png|jpe?g|svg|gif)$|(^|/)docs?/", re.IGNORECASE)
 
-# (pattern, why a reviewer should look closely)
-RISKY = [
-    (re.compile(r"(^|/)(migrations?|migrate|db/schema)|\.sql$", re.I), "database migration or schema"),
-    (re.compile(r"(^|/)(auth|security|permissions?|oauth|crypto)(/|\.|_)", re.I), "authentication or security code"),
-    (re.compile(r"(^|/)\.github/workflows/", re.I), "CI pipeline"),
-    (re.compile(r"(^|/)(Dockerfile|docker-compose[^/]*|k8s/|helm/|terraform/|infra/)|\.tf$", re.I), "infrastructure or deployment"),
-    (re.compile(r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|poetry\.lock|Pipfile(\.lock)?|go\.(mod|sum)|Podfile(\.lock)?|build\.gradle(\.kts)?|pubspec\.(yaml|lock)|Gemfile(\.lock)?)$", re.I), "dependency change"),
-    (re.compile(r"(^|/)(\.env[^/]*|config/[^/]*(prod|production)[^/]*|settings\.py)$", re.I), "configuration or secrets"),
+# Level 2 commands: (name, outcome env var, "is configured" env var, warn when not configured)
+COMMANDS = [
+    ("Install", "OUT_INSTALL", "HAS_INSTALL", False),
+    ("Lint", "OUT_LINT", "HAS_LINT", True),
+    ("Type check", "OUT_TYPECHECK", "HAS_TYPECHECK", True),
+    ("Unit tests", "OUT_TEST", "HAS_TEST", True),
+    ("Build", "OUT_BUILD", "HAS_BUILD", True),
 ]
+SETTING = {"Install": "INSTALL_CMD", "Lint": "LINT_CMD", "Type check": "TYPECHECK_CMD",
+           "Unit tests": "TEST_CMD", "Build": "BUILD_CMD"}
 
 
-def outcome_level(outcome, failure_level=FAIL):
-    outcome = (outcome or "").strip().lower()
-    if outcome == "success":
-        return PASS
-    if outcome in ("failure", "cancelled"):
-        return failure_level
-    return SKIP
+def key_pattern(key):
+    return re.compile(rf"(?<![A-Z0-9]){re.escape(key)}(?!\d)")
 
 
 def find_pr(args):
@@ -68,7 +56,7 @@ def find_pr(args):
         print(f"::error::'{args.key}' is not a valid Jira key", file=sys.stderr)
         print("found=false")
         return
-    pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(key)}(?!\d)")
+    pattern = key_pattern(key)
     prs = json.loads(Path(args.prs).read_text() or "[]")
     matches = [
         pr for pr in prs
@@ -96,29 +84,70 @@ def code_changed(args):
     print(f"code_changed={'true' if changed else 'false'}")
 
 
-def top_areas(files, limit=5):
-    totals = defaultdict(int)
-    for f in files:
-        parts = f.get("path", "").split("/")
-        if len(parts) >= 3:
-            area = "/".join(parts[:2]) + "/"   # e.g. src/payments/
-        elif len(parts) == 2:
-            area = parts[0] + "/"              # e.g. docs/
+def level1_checks(pr, key, bases):
+    """PR basics: linked to the right task, open, no conflicts, allowed target, ready for review."""
+    checks = []
+    title, branch = (pr.get("title") or ""), (pr.get("headRefName") or "")
+    pattern = key_pattern(key)
+    if key and pattern.search(title.upper()):
+        checks.append(("Linked to the Jira task", PASS, f"PR title mentions {key}"))
+    elif key and pattern.search(branch.upper()):
+        checks.append(("Linked to the Jira task", PASS, f"branch `{branch}` mentions {key}"))
+    else:
+        checks.append(("Linked to the Jira task", FAIL, f"{key} is not in the PR title or branch"))
+
+    state = (pr.get("state") or "OPEN").upper()
+    if state == "OPEN":
+        checks.append(("PR status", PASS, "open"))
+    else:
+        checks.append(("PR status", FAIL, f"{state.lower()}: open a new PR for this task"))
+
+    mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
+    if mergeable == "CONFLICTING":
+        checks.append(("Merge conflicts", FAIL, f"conflicts with `{pr.get('baseRefName', 'base')}`"))
+    elif mergeable == "MERGEABLE":
+        checks.append(("Merge conflicts", PASS, "none"))
+    else:
+        checks.append(("Merge conflicts", WARN, "not computed yet by GitHub; re-run the check"))
+
+    base = pr.get("baseRefName", "")
+    if base in bases:
+        checks.append(("Target branch", PASS, f"`{base}`"))
+    else:
+        checks.append(("Target branch", FAIL, f"`{base}` is not one of {', '.join(bases)}"))
+
+    if pr.get("isDraft"):
+        checks.append(("Ready for review", FAIL, "PR is still a draft: mark it ready for review"))
+    else:
+        checks.append(("Ready for review", PASS, "not a draft"))
+    return checks
+
+
+def level2_checks(env):
+    """Build and test: outcomes of the commands run against the PR's code."""
+    if env.get("DOCS_ONLY") == "true":
+        return [("Skipped (docs only)", INFO, "the PR only changes documentation or assets")]
+    checks = []
+    ran_any = False
+    for name, out_var, has_var, warn_if_missing in COMMANDS:
+        configured = env.get(has_var, "true") == "true"
+        outcome = (env.get(out_var) or "").strip().lower()
+        if not configured:
+            if warn_if_missing:
+                checks.append((name, WARN, f"not set up for this repo: set {SETTING[name]}"))
+            continue
+        if outcome == "success":
+            ran_any = True
+            checks.append((name, PASS, "passed"))
+        elif outcome in ("failure", "cancelled"):
+            ran_any = True
+            checks.append((name, FAIL, "failed: see the run logs"))
         else:
-            area = "(repo root)"
-        totals[area] += int(f.get("additions", 0)) + int(f.get("deletions", 0))
-    return sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:limit]
-
-
-def risky_files(files, limit=8):
-    found = []
-    for f in files:
-        path = f.get("path", "")
-        for pattern, why in RISKY:
-            if pattern.search(path):
-                found.append((path, why))
-                break
-    return found[:limit]
+            checks.append((name, FAIL, "did not run: see the run logs"))
+    job_result = env.get("CHECKS_RESULT", "")
+    if not ran_any and job_result in ("failure", "cancelled"):
+        checks.append(("Checks job", FAIL, f"did not complete ({job_result})"))
+    return checks
 
 
 def build_report(args):
@@ -127,7 +156,6 @@ def build_report(args):
     found = env.get("FOUND", "false") == "true"
     run_url = env.get("RUN_URL", "")
     event = env.get("EVENT", "")
-    size_warn = int(env.get("SIZE_WARN") or 400)
     bases = [b.strip() for b in (env.get("BASE_BRANCHES") or "main,master,develop").split(",") if b.strip()]
 
     pr = {}
@@ -135,88 +163,12 @@ def build_report(args):
         text = Path(args.pr).read_text().strip()
         pr = json.loads(text) if text else {}
 
-    checks = []  # (name, level, detail)
-
     if found and pr:
-        # Results of the commands run against the PR's code.
-        job_result = env.get("CHECKS_RESULT", "")
-        commands = [
-            ("Install", "OUT_INSTALL", FAIL),
-            ("Lint", "OUT_LINT", FAIL),
-            ("Type check", "OUT_TYPECHECK", FAIL),
-            ("Tests", "OUT_TEST", FAIL),
-            ("Build", "OUT_BUILD", FAIL),
-            ("Security scan", "OUT_SECURITY", WARN),
-        ]
-        ran_any = False
-        for name, var, failure_level in commands:
-            level = outcome_level(env.get(var), failure_level)
-            if level == SKIP:
-                continue
-            ran_any = True
-            detail = {PASS: "passed", FAIL: "failed: see run logs", WARN: "reported problems: see run logs"}[level]
-            checks.append((name, level, detail))
-        if env.get("DOCS_ONLY") == "true":
-            checks.append(("Code checks", INFO, "skipped: documentation-only change"))
-        elif job_result in ("failure", "cancelled") and not ran_any:
-            checks.append(("Checks job", FAIL, f"did not complete ({job_result})"))
-        elif not ran_any:
-            checks.append(("Code checks", WARN, "none configured: set LINT_CMD, TEST_CMD or BUILD_CMD"))
-
-        # Facts about the pull request itself.
-        mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
-        if mergeable == "CONFLICTING":
-            checks.append(("Merge conflicts", FAIL, f"conflicts with `{pr.get('baseRefName', 'base')}`"))
-        elif mergeable == "MERGEABLE":
-            checks.append(("Merge conflicts", PASS, "none"))
-        else:
-            checks.append(("Merge conflicts", WARN, "not computed yet by GitHub; re-run if needed"))
-
-        if pr.get("isDraft"):
-            checks.append(("Draft", WARN, "PR is still marked as draft"))
-
-        title, branch = (pr.get("title") or ""), (pr.get("headRefName") or "")
-        if key and key in title.upper():
-            checks.append(("Linked to Jira", PASS, f"title mentions {key}"))
-        elif key and key in branch.upper():
-            checks.append(("Linked to Jira", WARN, f"only the branch mentions {key}; add it to the PR title"))
-        else:
-            checks.append(("Linked to Jira", WARN, f"{key} not found in title or branch"))
-
-        body = (pr.get("body") or "").strip()
-        if len(body) >= 30:
-            checks.append(("Description", PASS, "present"))
-        else:
-            checks.append(("Description", WARN, "empty or very short: explain what and why"))
-
-        base = pr.get("baseRefName", "")
-        if base in bases:
-            checks.append(("Target branch", PASS, f"`{base}`"))
-        else:
-            checks.append(("Target branch", WARN, f"`{base}` is not one of {', '.join(bases)}"))
-
-        adds, dels = int(pr.get("additions", 0)), int(pr.get("deletions", 0))
-        nfiles = int(pr.get("changedFiles", 0))
-        size = f"+{adds} / -{dels} in {nfiles} files"
-        if adds + dels <= size_warn:
-            checks.append(("Size", PASS, size))
-        else:
-            checks.append(("Size", WARN, f"{size}: over {size_warn} lines, consider splitting"))
-
-        files = pr.get("files") or []
-        code_files = [f for f in files if not DOC_FILE.search(f.get("path", ""))]
-        test_files = [f for f in files if TEST_FILE.search(f.get("path", ""))]
-        if test_files:
-            checks.append(("Tests changed", PASS, f"{len(test_files)} test file(s) touched"))
-        elif code_files:
-            checks.append(("Tests changed", WARN, "code changed but no test files"))
-        else:
-            checks.append(("Tests changed", INFO, "docs or assets only"))
+        groups = [(L1, level1_checks(pr, key, bases)), (L2, level2_checks(env))]
     else:
-        files, size = [], ""
-        checks.append(("Pull request", FAIL, f"no open PR mentions {key} in its title or branch"))
+        groups = [("Match", [("Pull request", FAIL, f"no open PR mentions {key} in its title or branch")])]
 
-    levels = [level for _, level, _ in checks]
+    levels = [level for _, checks in groups for _, level, _ in checks]
     if not found or not pr:
         overall = "No PR found"
     elif FAIL in levels:
@@ -230,32 +182,28 @@ def build_report(args):
     counts = {lvl: levels.count(lvl) for lvl in (PASS, WARN, FAIL)}
     summary = f"{counts[PASS]} passed · {counts[WARN]} warnings · {counts[FAIL]} failed"
 
-    areas = top_areas(files)
-    risky = risky_files(files)
-
     # Markdown for the PR comment and the job summary.
     md = [MARKER, f"### {overall_icon} Jira review check: {overall} ({key})", ""]
     if pr:
-        md.append(f"[{pr.get('title', '')}]({pr.get('url', '')}) · {summary}")
+        md += [f"[{pr.get('title', '')}]({pr.get('url', '')}) · {summary}", ""]
+    for heading, checks in groups:
+        md += [f"**{heading}**", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
+        md += [f"| {name} | {ICON[level]} | {detail} |" for name, level, detail in checks]
         md.append("")
-    md += ["| Check | Result | Detail |", "| --- | --- | --- |"]
-    md += [f"| {name} | {ICON[level]} | {detail} |" for name, level, detail in checks]
-    if areas:
-        md += ["", "**Where to look first** (most changed lines)", ""]
-        md += [f"- `{area}`: {lines} lines" for area, lines in areas]
-    if risky:
-        md += ["", "**Needs careful review**", ""]
-        md += [f"- `{path}`: {why}" for path, why in risky]
     if run_url:
-        md += ["", f"[Full run and logs]({run_url})"]
-    Path(args.out_md).write_text("\n".join(md) + "\n")
+        md.append(f"[Full run and logs]({run_url})")
+    Path(args.out_md).write_text("\n".join(md).rstrip() + "\n")
 
-    # Plain-text pieces the Jira automation rule drops into a comment and a Slack message.
-    checks_text = "\n".join(f"{ICON[level]} {name}: {detail}" for name, level, detail in checks)
-    focus_lines = [f"• {area} ({lines} lines)" for area, lines in areas]
-    focus_lines += [f"• {path}: {why}" for path, why in risky]
-    focus_text = "\n".join(focus_lines) if focus_lines else "Nothing flagged."
-    slack_checks = "  ".join(f"{ICON[level]} {name}" for name, level, _ in checks if level != INFO)
+    # Plain-text pieces the Jira automation rule drops into a comment and Slack messages.
+    checks_text = "\n".join(
+        f"{heading}: " + "; ".join(f"{ICON[level]} {name} ({detail})" for name, level, detail in checks)
+        for heading, checks in groups
+    )
+    short = {L1: "PR basics", L2: "Build and test", "Match": "Match"}
+    slack_checks = "\n".join(
+        f"{short[heading]}: " + "  ".join(f"{ICON[level]} {name}" for name, level, _ in checks)
+        for heading, checks in groups
+    )
 
     payload = {
         "issues": [key],
@@ -267,9 +215,7 @@ def build_report(args):
             "pr_title": pr.get("title", ""),
             "pr_url": pr.get("url", ""),
             "run_url": run_url,
-            "size": size,
             "checks_text": checks_text,
-            "focus_text": focus_text,
             "slack_checks": slack_checks,
         },
     }
