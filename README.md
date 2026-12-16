@@ -17,3 +17,5 @@ dependencies, so the checks run in under a minute.
 4. In Jira, move SBX-1 to **Review Requested** and pick a reviewer.
 
 To see a failed check, change `TAX_RATE` in `src/cart.js` or add a `console.log`.
+## Test
+Test Github workflow
