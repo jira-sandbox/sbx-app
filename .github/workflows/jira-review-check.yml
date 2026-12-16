@@ -1,20 +1,27 @@
 # Jira review check
 #
 # Runs when Jira automation asks for it (a work item moved to "Review Requested")
-# and on every pull request update. It checks out the PR's code, runs your
-# lint / type check / tests / build commands, looks at the PR itself
-# (conflicts, size, tests touched, risky files), then:
-#   1. posts or updates one summary comment on the PR,
-#   2. writes the same summary to the run's job summary,
-#   3. sends the results to a Jira automation incoming webhook.
+# and on every pull request update. It
+#   - matches the PR to the Jira work item (key in the PR title or branch),
+#   - Level 1, PR basics: linked to the right task, PR open, no merge
+#     conflicts, allowed target branch, not a draft,
+#   - Level 2, build and test: install, lint, type check, unit tests, build,
+# then posts one summary comment on the PR, writes the job summary and sends
+# the results to a Jira automation incoming webhook.
 #
 # Setup (Settings -> Secrets and variables -> Actions):
 #   Secrets:   JIRA_WEBHOOK_URL, JIRA_WEBHOOK_TOKEN
 #   Variables: JIRA_PROJECT_KEY (e.g. APP)
 #              NODE_VERSION and/or PYTHON_VERSION (optional toolchains)
-#              INSTALL_CMD, LINT_CMD, TYPECHECK_CMD, TEST_CMD, BUILD_CMD, SECURITY_CMD
-#              SIZE_WARN (default 400), BASE_BRANCHES (default main,master,develop)
-# Any command variable left empty is skipped.
+#              INSTALL_CMD, LINT_CMD, TYPECHECK_CMD, TEST_CMD, BUILD_CMD
+#              BASE_BRANCHES (default main,master,develop): the branches a
+#              task's PR may target, e.g. "develop" (Level 1 target check).
+# A PR with no Jira key in its title or branch is simply not linked to a task:
+# the run ends green with a note. Each task must still have an open PR before
+# review (Jira Rule 3 sends it back otherwise, and the check reports
+# "No PR found").
+# A Level 2 command left empty is skipped and reported as a warning
+# (INSTALL_CMD excepted, since some stacks need no install step).
 
 name: Jira review check
 
@@ -30,7 +37,8 @@ on:
         required: false
         type: string
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # "edited" re-runs the check when someone fixes the PR title.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 concurrency:
   group: jira-review-${{ inputs.issue_key || github.event.pull_request.number }}
@@ -75,8 +83,10 @@ jobs:
             key=$(printf '%s %s' "$PR_TITLE" "$PR_BRANCH" | tr '[:lower:]' '[:upper:]' \
                   | grep -oE "(^|[^A-Z0-9])${PROJECT_KEY}-[0-9]+" | head -n1 | grep -oE "${PROJECT_KEY}-[0-9]+" || true)
             if [ -z "$key" ]; then
-              echo "No ${PROJECT_KEY}-123 style key in the PR title or branch; nothing to report."
+              # Not every PR belongs to a Jira task. Without a key there is nothing
+              # to check against Jira, so the run ends green with a note.
               echo "found=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::No ${PROJECT_KEY} key in this PR's title or branch, so it isn't linked to a Jira task. To link it, put the key in the title, for example \"${PROJECT_KEY}-12: add discount\"."
               exit 0
             fi
             {
@@ -115,7 +125,6 @@ jobs:
       typecheck: ${{ steps.typecheck.outcome }}
       test: ${{ steps.test.outcome }}
       build: ${{ steps.build.outcome }}
-      security: ${{ steps.security.outcome }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -162,12 +171,6 @@ jobs:
         continue-on-error: true
         run: ${{ vars.BUILD_CMD }}
 
-      - name: Security scan
-        id: security
-        if: vars.SECURITY_CMD != ''
-        continue-on-error: true
-        run: ${{ vars.SECURITY_CMD }}
-
   report:
     name: Report to the PR, Jira and Slack
     needs: [resolve, checks]
@@ -191,7 +194,7 @@ jobs:
           set -euo pipefail
           if [ "$FOUND" = "true" ]; then
             gh pr view "$PR" --repo "$REPO" \
-              --json number,title,body,url,isDraft,mergeable,baseRefName,headRefName,additions,deletions,changedFiles,files > pr.json
+              --json number,title,url,state,isDraft,mergeable,baseRefName,headRefName > pr.json
           else
             : > pr.json
           fi
@@ -210,8 +213,11 @@ jobs:
           OUT_TYPECHECK: ${{ needs.checks.outputs.typecheck }}
           OUT_TEST: ${{ needs.checks.outputs.test }}
           OUT_BUILD: ${{ needs.checks.outputs.build }}
-          OUT_SECURITY: ${{ needs.checks.outputs.security }}
-          SIZE_WARN: ${{ vars.SIZE_WARN }}
+          HAS_INSTALL: ${{ vars.INSTALL_CMD != '' }}
+          HAS_LINT: ${{ vars.LINT_CMD != '' }}
+          HAS_TYPECHECK: ${{ vars.TYPECHECK_CMD != '' }}
+          HAS_TEST: ${{ vars.TEST_CMD != '' }}
+          HAS_BUILD: ${{ vars.BUILD_CMD != '' }}
           BASE_BRANCHES: ${{ vars.BASE_BRANCHES }}
         run: |
           python3 .github/scripts/jira_review.py report --pr pr.json \
