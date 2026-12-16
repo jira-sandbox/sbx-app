@@ -20,3 +20,4 @@ export function subtotal(cart) {
 export function total(cart) {
   return Math.round(subtotal(cart) * (1 + TAX_RATE) * 100) / 100;
 }
+//test code flow 
