@@ -23,6 +23,7 @@ import re
 import sys
 from pathlib import Path
 
+SCRIPT_VERSION = "2026-12-17b"
 KEY_FORMAT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 MARKER = "<!-- jira-review-check -->"
 
@@ -100,7 +101,7 @@ def level1_checks(pr, key, bases):
     if state == "OPEN":
         checks.append(("PR status", PASS, "open"))
     else:
-        checks.append(("PR status", FAIL, f"{state.lower()}: open a new PR for this task"))
+        checks.append(("PR status", FAIL, f"{state.lower()}, open a new PR for this task"))
 
     mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
     if mergeable == "CONFLICTING":
@@ -117,7 +118,7 @@ def level1_checks(pr, key, bases):
         checks.append(("Target branch", FAIL, f"`{base}` is not one of {', '.join(bases)}"))
 
     if pr.get("isDraft"):
-        checks.append(("Ready for review", FAIL, "PR is still a draft: mark it ready for review"))
+        checks.append(("Ready for review", FAIL, "still a draft, mark it ready for review"))
     else:
         checks.append(("Ready for review", PASS, "not a draft"))
     return checks
@@ -134,20 +135,82 @@ def level2_checks(env):
         outcome = (env.get(out_var) or "").strip().lower()
         if not configured:
             if warn_if_missing:
-                checks.append((name, WARN, f"not set up for this repo: set {SETTING[name]}"))
+                checks.append((name, WARN, f"not set up for this repo (set {SETTING[name]})"))
             continue
         if outcome == "success":
             ran_any = True
             checks.append((name, PASS, "passed"))
         elif outcome in ("failure", "cancelled"):
             ran_any = True
-            checks.append((name, FAIL, "failed: see the run logs"))
+            checks.append((name, FAIL, "failed, see the run logs"))
         else:
-            checks.append((name, FAIL, "did not run: see the run logs"))
+            checks.append((name, FAIL, "did not run, see the run logs"))
     job_result = env.get("CHECKS_RESULT", "")
     if not ran_any and job_result in ("failure", "cancelled"):
         checks.append(("Checks job", FAIL, f"did not complete ({job_result})"))
     return checks
+
+
+# Slack text: no per-check emojis. The Jira rule adds one verdict emoji in front.
+SHORT = {L1: "PR basics", L2: "Build and test", "Match": "Pull request"}
+BULLET = "\u2003• "  # em spaces keep the indent in Slack
+SUB_BULLET = "\u2003\u2003◦ "
+HEADLINE = {
+    "Passed": "Checks passed",
+    "Passed with warnings": "Checks passed with warnings",
+    "Failed": "Checks failed",
+    "No PR found": "No pull request found",
+}
+AUTHOR_NOTE = {
+    "Passed": "your PR is now with the reviewer.",
+    "Passed with warnings": "your PR is now with the reviewer. Please look at the warnings.",
+    "Failed": "please fix the failed items, then push or request review again.",
+    "No PR found": "open a PR from your dev branch into develop with {key} in the title, then request review again.",
+}
+REVIEWER_NOTE = {
+    "Passed": "ready for your review.",
+    "Passed with warnings": "ready for your review. Note the warnings.",
+    "Failed": "the author needs to fix these first. You can request changes to send it back.",
+    "No PR found": "there is no PR to review yet. You can request changes to send it back.",
+}
+
+
+def slack_bullets(groups, links):
+    """Italic section titles with bullets, like Slack's own list style.
+
+    _Results_: one bullet per level, with failed and warning checks under it.
+    _Links_: the PR and the full report.
+    """
+    lines = ["_Results_"]
+    for heading, checks in groups:
+        name = SHORT[heading]
+        if heading == "Match":
+            lines.append(f"{BULLET}{name}: {checks[0][2]}")
+            continue
+        if len(checks) == 1 and checks[0][1] == INFO:
+            lines.append(f"{BULLET}{name}: skipped, {checks[0][2]}")
+            continue
+        crashed = [c for c in checks if c[0] == "Checks job"]
+        if crashed:
+            lines.append(f"{BULLET}{name}: did not run")
+            lines.append(f"{SUB_BULLET}The checks job {crashed[0][2]}, see the run logs")
+            continue
+        n = {lvl: sum(1 for _, level, _ in checks if level == lvl) for lvl in (PASS, WARN, FAIL)}
+        if not checks:
+            lines.append(f"{BULLET}{name}: nothing ran")
+        elif n[FAIL] == 0 and n[WARN] == 0:
+            lines.append(f"{BULLET}{name}: all {len(checks)} passed")
+        else:
+            parts = [f"{n[PASS]} passed"]
+            if n[FAIL]:
+                parts.append(f"{n[FAIL]} failed")
+            if n[WARN]:
+                parts.append(f"{n[WARN]} warning" + ("s" if n[WARN] > 1 else ""))
+            lines.append(f"{BULLET}{name}: " + ", ".join(parts))
+            lines += [f"{SUB_BULLET}{check}: {detail}" for check, level, detail in checks if level in (FAIL, WARN)]
+    if links:
+        lines += ["_Links_", BULLET + " · ".join(links)]
+    return "\n".join(lines)
 
 
 def build_report(args):
@@ -180,7 +243,7 @@ def build_report(args):
     overall_icon = {"Passed": "✅", "Passed with warnings": "⚠️", "Failed": "❌", "No PR found": "❌"}[overall]
 
     counts = {lvl: levels.count(lvl) for lvl in (PASS, WARN, FAIL)}
-    summary = f"{counts[PASS]} passed · {counts[WARN]} warnings · {counts[FAIL]} failed"
+    summary = f"{counts[PASS]} passed · {counts[WARN]} warning{'' if counts[WARN] == 1 else 's'} · {counts[FAIL]} failed"
 
     # Markdown for the PR comment and the job summary.
     md = [MARKER, f"### {overall_icon} Jira review check: {overall} ({key})", ""]
@@ -191,7 +254,7 @@ def build_report(args):
         md += [f"| {name} | {ICON[level]} | {detail} |" for name, level, detail in checks]
         md.append("")
     if run_url:
-        md.append(f"[Full run and logs]({run_url})")
+        md.append(f"[Full run and logs]({run_url}) · script version {SCRIPT_VERSION}")
     Path(args.out_md).write_text("\n".join(md).rstrip() + "\n")
 
     # Plain-text pieces the Jira automation rule drops into a comment and Slack messages.
@@ -199,11 +262,12 @@ def build_report(args):
         f"{heading}: " + "; ".join(f"{ICON[level]} {name} ({detail})" for name, level, detail in checks)
         for heading, checks in groups
     )
-    short = {L1: "PR basics", L2: "Build and test", "Match": "Match"}
-    slack_checks = "\n".join(
-        f"{short[heading]}: " + "  ".join(f"{ICON[level]} {name}" for name, level, _ in checks)
-        for heading, checks in groups
-    )
+    links = []
+    if pr.get("url"):
+        links.append(f"<{pr['url']}|PR #{pr.get('number', '')}>")
+    if run_url:
+        links.append(f"<{run_url}|Full report>")
+    slack_checks = slack_bullets(groups, links)
 
     payload = {
         "issues": [key],
@@ -217,6 +281,10 @@ def build_report(args):
             "run_url": run_url,
             "checks_text": checks_text,
             "slack_checks": slack_checks,
+            "headline": HEADLINE[overall],
+            "author_note": AUTHOR_NOTE[overall].format(key=key),
+            "reviewer_note": REVIEWER_NOTE[overall],
+            "script_version": SCRIPT_VERSION,
         },
     }
     Path(args.out_json).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
