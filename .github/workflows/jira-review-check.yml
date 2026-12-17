@@ -1,7 +1,9 @@
 # Jira review check
 #
-# Runs when Jira automation asks for it (a work item moved to "Review Requested")
-# and on every pull request update. It
+# Runs on every pull request update (opened, pushed to, reopened, marked ready,
+# title edited). It can also be started by hand: Actions -> Jira review check ->
+# Run workflow, with the Jira key. Jira does not start it (no token needed);
+# Jira keeps the latest result and shows it when review is requested. It
 #   - matches the PR to the Jira work item (key in the PR title or branch),
 #   - Level 1, PR basics: linked to the right task, PR open, no merge
 #     conflicts, allowed target branch, not a draft,
@@ -18,8 +20,9 @@
 #              task's PR may target, e.g. "develop" (Level 1 target check).
 # A PR with no Jira key in its title or branch is simply not linked to a task:
 # the run ends green with a note. Each task must still have an open PR before
-# review (Jira Rule 3 sends it back otherwise, and the check reports
-# "No PR found").
+# review (Jira Rule 3 sends it back otherwise).
+# A run cancelled by a newer push to the same PR reports nothing; the newer
+# run reports instead.
 # A Level 2 command left empty is skipped and reported as a warning
 # (INSTALL_CMD excepted, since some stacks need no install step).
 
@@ -174,7 +177,7 @@ jobs:
   report:
     name: Report to the PR, Jira and Slack
     needs: [resolve, checks]
-    if: always() && needs.resolve.outputs.issue_key != ''
+    if: ${{ !cancelled() && needs.resolve.outputs.issue_key != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
