@@ -23,6 +23,7 @@ import re
 import sys
 from pathlib import Path
 
+SCRIPT_VERSION = "2026-12-17b"
 KEY_FORMAT = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 MARKER = "<!-- jira-review-check -->"
 
@@ -152,7 +153,8 @@ def level2_checks(env):
 
 # Slack text: no per-check emojis. The Jira rule adds one verdict emoji in front.
 SHORT = {L1: "PR basics", L2: "Build and test", "Match": "Pull request"}
-SUB_BULLET = "\u2003◦ "  # em space keeps the indent in Slack
+BULLET = "\u2003• "  # em spaces keep the indent in Slack
+SUB_BULLET = "\u2003\u2003◦ "
 HEADLINE = {
     "Passed": "Checks passed",
     "Passed with warnings": "Checks passed with warnings",
@@ -174,36 +176,40 @@ REVIEWER_NOTE = {
 
 
 def slack_bullets(groups, links):
-    """One bullet per level; failed and warning checks listed under it; links last."""
-    lines = []
+    """Italic section titles with bullets, like Slack's own list style.
+
+    _Results_: one bullet per level, with failed and warning checks under it.
+    _Links_: the PR and the full report.
+    """
+    lines = ["_Results_"]
     for heading, checks in groups:
         name = SHORT[heading]
         if heading == "Match":
-            lines.append(f"• *{name}:* {checks[0][2]}")
+            lines.append(f"{BULLET}{name}: {checks[0][2]}")
             continue
         if len(checks) == 1 and checks[0][1] == INFO:
-            lines.append(f"• *{name}:* skipped, {checks[0][2]}")
+            lines.append(f"{BULLET}{name}: skipped, {checks[0][2]}")
             continue
         crashed = [c for c in checks if c[0] == "Checks job"]
         if crashed:
-            lines.append(f"• *{name}:* did not run")
+            lines.append(f"{BULLET}{name}: did not run")
             lines.append(f"{SUB_BULLET}The checks job {crashed[0][2]}, see the run logs")
             continue
         n = {lvl: sum(1 for _, level, _ in checks if level == lvl) for lvl in (PASS, WARN, FAIL)}
         if not checks:
-            lines.append(f"• *{name}:* nothing ran")
+            lines.append(f"{BULLET}{name}: nothing ran")
         elif n[FAIL] == 0 and n[WARN] == 0:
-            lines.append(f"• *{name}:* all {len(checks)} passed")
+            lines.append(f"{BULLET}{name}: all {len(checks)} passed")
         else:
             parts = [f"{n[PASS]} passed"]
             if n[FAIL]:
                 parts.append(f"{n[FAIL]} failed")
             if n[WARN]:
                 parts.append(f"{n[WARN]} warning" + ("s" if n[WARN] > 1 else ""))
-            lines.append(f"• *{name}:* " + ", ".join(parts))
+            lines.append(f"{BULLET}{name}: " + ", ".join(parts))
             lines += [f"{SUB_BULLET}{check}: {detail}" for check, level, detail in checks if level in (FAIL, WARN)]
     if links:
-        lines.append("• *Links:* " + " · ".join(links))
+        lines += ["_Links_", BULLET + " · ".join(links)]
     return "\n".join(lines)
 
 
@@ -248,7 +254,7 @@ def build_report(args):
         md += [f"| {name} | {ICON[level]} | {detail} |" for name, level, detail in checks]
         md.append("")
     if run_url:
-        md.append(f"[Full run and logs]({run_url})")
+        md.append(f"[Full run and logs]({run_url}) · script version {SCRIPT_VERSION}")
     Path(args.out_md).write_text("\n".join(md).rstrip() + "\n")
 
     # Plain-text pieces the Jira automation rule drops into a comment and Slack messages.
@@ -278,6 +284,7 @@ def build_report(args):
             "headline": HEADLINE[overall],
             "author_note": AUTHOR_NOTE[overall].format(key=key),
             "reviewer_note": REVIEWER_NOTE[overall],
+            "script_version": SCRIPT_VERSION,
         },
     }
     Path(args.out_json).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
